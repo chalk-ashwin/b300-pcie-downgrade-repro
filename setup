@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Temporary, single-function setup for an exclusively reserved Ubuntu lab host.
+set -euo pipefail
+umask 077
+die() { echo "STOP: $*" >&2; exit 2; }
+[[ $# == 2 && ($1 == prepare || $1 == restore) ]] || die "Usage: sudo ./setup prepare|restore PCI_ADDRESS"
+[[ $EUID == 0 ]] || die "Run with sudo"
+gpu=$2
+[[ $gpu =~ ^[0-9a-f]{4}:[0-9a-f]{2}:00\.0$ ]] || die "Expected a full PCI address such as 0000:dd:00.0"
+pci=/sys/bus/pci
+dev=$pci/devices/$gpu
+state=/run/b300-vfio-$gpu
+driver() { if [[ -L $dev/driver ]]; then basename "$(readlink "$dev/driver")"; else echo unbound; fi; }
+exec 9<"$pci/devices"
+flock -n 9 || die "Another setup or probe is running"
+[[ $(cat "$dev/vendor") == 0x10de && $(cat "$dev/device") == 0x3182 ]] || die "Expected NVIDIA B300 (10de:3182)"
+[[ -L $dev/iommu_group ]] || die "Enable IOMMU before continuing"
+for path in "$dev"/iommu_group/devices/*; do
+    [[ ${path##*/} == "$gpu" || $(cat "$path/class") == 0x0604* ]] || die "Shared IOMMU group: $path"
+done
+command -v fuser >/dev/null || die "Install psmisc"
+unused() {
+    local nodes=() path rc
+    for path in "$@"; do
+        if [[ -c $path ]]; then nodes+=("$path"); fi
+    done
+    if (( ${#nodes[@]} )); then
+        rc=0
+        local owners
+        owners=$(fuser "${nodes[@]}" 2>&1) || rc=$?
+        [[ $rc == 1 && -z $owners ]] || die "Device in use or ownership check failed: $owners"
+    fi
+}
+unused /dev/kvm /dev/iommu /dev/vfio/[0-9]* /dev/vfio/devices/*
+recent=$(journalctl -k --since '65 seconds ago' --no-pager)
+if grep -Eiq 'vfio-pci .*reset|AER:.*(Fatal|Uncorrected)|DPC:.*containment|IOMMU.*fault' <<<"$recent"; then
+    die "Inspect the kernel journal for recent resets or PCI errors. Allow at least 70 seconds after reset."
+fi
+if [[ $1 == prepare ]]; then
+    [[ ! -e $state ]] || die "Saved setup found at $state. Check the host before restoring."
+    original=$(driver)
+    [[ -f $dev/reset_method ]] || die "Missing reset_method"
+    [[ $original == nvidia || $original == vfio-pci ]] || die "Unsupported driver: $original"
+    [[ $(cat "$dev/current_link_speed") == '64.0 GT/s PCIe' && $(cat "$dev/current_link_width") == 16 ]] || die "Expected Gen6 x16 before setup"
+    if [[ $original == nvidia ]]; then
+        [[ $(cat "$dev/driver_override") == '(null)' ]] || die "Existing driver override"
+        [[ ! -f $dev/boot_vga || $(cat "$dev/boot_vga") == 0 ]] || die "Boot display GPU"
+        jobs=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)
+        [[ -z $jobs ]] || die "GPU jobs active"
+    fi
+    modprobe iommufd
+    modprobe vfio-pci
+    [[ -c /dev/iommu ]] || die "Missing /dev/iommu"
+    if [[ $original == vfio-pci && -z $(cat "$dev/reset_method") ]]; then
+        echo "Already prepared. Run sudo ./repro --check --gpu $gpu. No restore needed."
+        exit 0
+    fi
+    mkdir "$state"
+    echo "$original" >"$state/driver"
+    methods=$(cat "$dev/reset_method")
+    printf '%s\n' "$methods" >"$state/methods"
+    touch "$state/services"
+    echo "Saved settings in $state. To restore after checking host health: sudo ./setup restore $gpu"
+    if [[ $original == nvidia ]]; then
+        for svc in nvidia-dcgm nvidia-fabricmanager nvidia-persistenced; do
+            if systemctl is-active --quiet "$svc"; then
+                echo "$svc" >>"$state/services"
+                systemctl stop "$svc"
+            fi
+        done
+        unused /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm
+        touch "$state/changed"
+        echo vfio-pci >"$dev/driver_override"
+        echo "$gpu" >"$dev/driver/unbind"
+        echo "$gpu" >"$pci/drivers_probe"
+    fi
+    [[ $(driver) == vfio-pci ]] || die "VFIO binding failed"
+    echo >"$dev/reset_method"
+    [[ -z $(cat "$dev/reset_method") ]] || die "Reset methods still enabled"
+    echo "Waiting 70 seconds for the device to settle..."
+    sleep 70
+    echo "Prepared $gpu. Next: sudo ./repro --check --gpu $gpu"
+else
+    [[ -s $state/driver && -f $state/methods && -f $state/services ]] || die "No saved state for $gpu"
+    original=$(cat "$state/driver")
+    [[ -s $state/methods ]] || die "Missing saved reset methods"
+    if [[ -f $state/changed && $(( $(date +%s) - $(stat -c %Y "$state/changed") )) -lt 70 ]]; then
+        die "Wait at least 70 seconds after the driver change"
+    fi
+    if [[ $original == nvidia ]]; then
+        if [[ $(driver) == vfio-pci ]]; then
+            [[ $(cat "$dev/current_link_speed") == '64.0 GT/s PCIe' && $(cat "$dev/current_link_width") == 16 ]] || die "Degraded link. Preserve logs and contact the host operator before recovery."
+        fi
+        case $(driver) in
+            vfio-pci|nvidia|unbound) ;;
+            *) die "Unexpected driver" ;;
+        esac
+        echo >"$dev/driver_override"
+        if [[ $(driver) == vfio-pci ]]; then echo "$gpu" >"$dev/driver/unbind"; fi
+        printf '%s\n' "$(cat "$state/methods")" >"$dev/reset_method"
+        modprobe nvidia
+        if [[ $(driver) == unbound ]]; then echo "$gpu" >"$pci/drivers_probe"; fi
+        [[ $(driver) == nvidia ]] || die "NVIDIA rebind failed"
+        while read -r svc; do systemctl start "$svc"; done < <(tac "$state/services")
+        nvidia-smi -i "$gpu" --query-gpu=pci.bus_id,pcie.link.gen.current,pcie.link.width.current --format=csv
+    else
+        [[ $original == vfio-pci && $(driver) == vfio-pci ]] || die "Unexpected driver"
+        printf '%s\n' "$(cat "$state/methods")" >"$dev/reset_method"
+    fi
+    [[ $(cat "$state/methods") == "$(cat "$dev/reset_method")" ]] || die "Reset methods differ from saved settings"
+    rm -f -- "$state/changed"
+    rm -- "$state/driver" "$state/methods" "$state/services"
+    rmdir "$state"
+    echo "Restored $gpu to $original"
+fi

@@ -1,0 +1,288 @@
+#!/usr/bin/python3 -I
+"""Run locally on a reserved B300 VFIO host. Test one GPU at a time."""
+
+import argparse
+import csv
+import datetime
+import fcntl
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import signal
+import tempfile
+import time
+import runpy
+
+ROOT = Path(__file__).resolve().parent
+PCI = Path("/sys/bus/pci/devices")
+evaluate = runpy.run_path(str(ROOT / "verdict.py"))["evaluate"]
+
+
+def check(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def read(p):
+    return p.read_text().strip()
+
+
+def journal(since):
+    return sp.check_output(
+        [
+            "journalctl",
+            "-k",
+            "--no-pager",
+            "-o",
+            "short-iso-precise",
+            "--since",
+            f"@{int(since)}",
+        ],
+        text=True,
+        errors="replace",
+    )
+
+
+def discover():
+    return sorted(
+        p
+        for p in PCI.iterdir()
+        if read(p / "vendor") == "0x10de" and read(p / "device") == "0x3182"
+    )
+
+
+def idle(devices):
+    nodes = []
+    groups = []
+    for p in devices:
+        check(
+            (p / "driver").resolve().name == "vfio-pci"
+            and not read(p / "reset_method"),
+            f"{p.name} needs vfio-pci and empty reset_method",
+        )
+        (cdev,) = (p / "vfio-dev").glob("vfio*")
+        nodes.append("/dev/vfio/devices/" + cdev.name)
+        group = (p / "iommu_group").resolve(strict=True)
+        groups.append("/dev/vfio/" + group.name)
+        for member in (group / "devices").iterdir():
+            check(
+                member.name in {q.name for q in devices}
+                or read(member / "class").startswith("0x0604"),
+                f"unassigned IOMMU group member {member.name}",
+            )
+    files = nodes + groups + ["/dev/iommu"]
+    if Path("/dev/kvm").exists():
+        files.append("/dev/kvm")
+    check(all(Path(n).is_char_device() for n in files), "missing device nodes")
+    owner = sp.run(["fuser", *files], capture_output=True)
+    check(
+        owner.returncode == 1 and not owner.stderr and not owner.stdout,
+        "device busy or owner check failed",
+    )
+    log = journal(time.time() - 65)
+    check(
+        not re.search(
+            r"vfio-pci .*reset|AER:.*(?:Fatal|Uncorrected)|DPC:.*containment|IOMMU.*fault",
+            log,
+        ),
+        "recent reset or PCI error, inspect journal and wait for cooldown",
+    )
+    for p in devices:
+        check(
+            read(p / "current_link_speed") == "64.0 GT/s PCIe"
+            and read(p / "current_link_width") == "16",
+            f"{p.name} already below Gen6 x16, cannot attribute a new drop",
+        )
+        # Empirical healthy PCI configuration on the reference B300s.
+        config = (p / "config").read_bytes()
+        check(
+            config[0xAF4:0xAFC] == bytes.fromhex("de10c00100000800")
+            and config[0xB08:0xB0C] == bytes.fromhex("ff000000"),
+            f"{p.name} unexpected boot status",
+        )
+    return nodes
+
+
+def trial(devices, folder):
+    nodes = idle(devices)
+    folder.mkdir(mode=0o700)
+    bdfs = [p.name for p in devices]
+    print("Sampling", *bdfs, flush=True)
+    with (folder / "links.csv").open("w") as trace:
+        sampler = sp.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                str(ROOT / "capture/links.py"),
+                "--seconds",
+                "600",
+                "--interval",
+                "0.1",
+                *bdfs,
+            ],
+            start_new_session=True,
+            stdout=trace,
+        )
+        try:
+            time.sleep(3)
+            check(sampler.poll() is None and trace.tell() > 0, "sampler failed")
+            check(nodes == idle(devices), "device mapping changed")
+            start = time.time()
+            with (folder / "probe.log").open("w") as log:
+                probe = sp.run(
+                    [
+                        "unshare",
+                        "--mount",
+                        "--propagation",
+                        "private",
+                        "bash",
+                        str(ROOT / "vfio/owner.sh"),
+                        str(len(nodes)),
+                        *bdfs,
+                        *nodes,
+                    ],
+                    cwd=folder.parent,
+                    start_new_session=True,
+                    stdout=log,
+                    stderr=sp.STDOUT,
+                )
+            events = read(folder / "probe.log")
+            if " open" in events:
+                print("Released. Monitoring links for 70 seconds.", flush=True)
+                time.sleep(70)
+            check(
+                probe.returncode == 0 and "all released" in events,
+                "probe failed, see probe.log",
+            )
+            check(sampler.poll() is None, "sampler stopped")
+        finally:
+            sampler.terminate()
+            sampler.wait()
+    lines = [
+        s for s in journal(start).splitlines() if "vfio-pci " in s and "reset done" in s
+    ]
+    (folder / "kernel.log").write_text("\n".join(lines) + "\n")
+    return score(folder)
+
+
+def score(folder):
+    log = read(folder / "probe.log").splitlines()
+    check(log[-1].endswith(" all released"), "release did not complete")
+    (opened,) = [line.split() for line in log if line.endswith(" open")]
+    (closed,) = [line.split() for line in log if line.endswith(" closed")]
+    b = opened[1]
+    check(b == closed[1], "device changed")
+    start = datetime.datetime.fromisoformat(
+        opened[0].replace("Z", "+00:00")
+    ).timestamp()
+    end = datetime.datetime.fromisoformat(closed[0].replace("Z", "+00:00")).timestamp()
+    check(
+        end - start >= 70 and any(line.endswith(f" {b} attached") for line in log),
+        "missing VFIO hold",
+    )
+    lines = read(folder / "kernel.log").splitlines()
+    with (folder / "links.csv").open() as trace:
+        rows = list(csv.DictReader(trace))
+    resets = [
+        datetime.datetime.fromisoformat(s.split()[0]).timestamp()
+        for s in lines
+        if f"vfio-pci {b}: reset done" in s
+    ]
+    samples = [
+        (
+            datetime.datetime.fromisoformat(r["utc"]).timestamp(),
+            r["speed"] + " x" + r["width"],
+        )
+        for r in rows
+        if r["pci"] == b
+    ]
+    result, why = evaluate(samples, resets, start, end)
+    print(b, result, why)
+    return {"RED": 1, "GREEN": 0, "INCONCLUSIVE": 2}[result]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--gpu", default="0000:dd:00.0", help="B300 PCI address (default 0000:dd:00.0)"
+    )
+    parser.add_argument("--iterations", type=int, default=1, choices=range(1, 11))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check", action="store_true", help="check host readiness without opening VFIO"
+    )
+    mode.add_argument(
+        "--replay", type=Path, help="score a saved run without opening hardware"
+    )
+    a = parser.parse_args()
+    if a.replay:
+        return score(a.replay)
+    check(os.geteuid() == 0, "run with sudo")
+    os.umask(0o077)
+    lock = os.open(PCI, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    devices = [p for p in discover() if p.name == a.gpu]
+    check(devices, "no matching B300")
+    idle(devices)
+    if a.check:
+        sp.run(["gcc", "-fsyntax-only", str(ROOT / "vfio/probe.c")], check=True)
+        print(f"READY {a.gpu} vfio-pci, Gen6 x16. No device opened.")
+        return None
+    base = Path(tempfile.mkdtemp(prefix="vfio-trial.", dir=ROOT))
+    print("Artifacts", base, flush=True)
+    (base / "dev").mkdir()
+    os.environ["TMPDIR"] = str(base)
+    sp.run(
+        [
+            "gcc",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            str(ROOT / "vfio/probe.c"),
+            "-o",
+            str(base / "probe"),
+        ],
+        check=True,
+    )
+    (base / "probe").chmod(0o755)
+    base.chmod(0o711)
+    # Let an in-flight session finish its hold and cooldown before stopping.
+    stop = []
+
+    def request_stop(signum, frame):
+        stop.append(signum)
+        print("Stopping after the current release and cooldown.", flush=True)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, request_stop)
+    for i in range(a.iterations):
+        if stop:
+            return 2
+        print(f"Trial {i + 1}/{a.iterations}", flush=True)
+        rc = trial(devices, base / f"run-{i + 1}")
+        if rc:
+            return rc
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        IndexError,
+        KeyError,
+        TypeError,
+        sp.SubprocessError,
+    ) as exc:
+        print("INCONCLUSIVE", exc)
+        code = 2
+    if code is None:
+        sys.exit(0)
+    print(["GREEN", "RED", "INCONCLUSIVE"][code])
+    sys.exit(code)
